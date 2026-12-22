@@ -108,11 +108,11 @@ jobs:
           curl -sSL -o ci/bench/model.bin "$MODEL_URL"
           if [ "${{ matrix.platform }}" = "windows" ]; then
             curl -sSL -o godot.zip "https://github.com/godotengine/godot-builds/releases/download/${GODOT_VERSION}-stable/Godot_v${GODOT_VERSION}-stable_win64.exe.zip"
-            unzip -q godot.zip -d godot
+            python -m zipfile -e godot.zip godot  # no unzip on windows-latest any more
             echo "GODOT=$PWD/godot/Godot_v${GODOT_VERSION}-stable_win64_console.exe" >> "$GITHUB_ENV"
           else
             curl -sSL -o godot.zip "https://github.com/godotengine/godot-builds/releases/download/${GODOT_VERSION}-stable/Godot_v${GODOT_VERSION}-stable_linux.x86_64.zip"
-            unzip -q godot.zip -d godot
+            python -m zipfile -e godot.zip godot  # no unzip on windows-latest any more
             chmod +x godot/Godot_v${GODOT_VERSION}-stable_linux.x86_64
             echo "GODOT=$PWD/godot/Godot_v${GODOT_VERSION}-stable_linux.x86_64" >> "$GITHUB_ENV"
           fi
