@@ -129,6 +129,12 @@ jobs:
           "$GODOT" --headless --path ci/bench -s bench.gd -- --runs=3 --ctx=512 2>&1 | tee -a bench_best.log
           "$GODOT" --headless --path ci/bench -s bench.gd -- --runs=3 --ctx=512 --threads=4 2>&1 | tee -a bench_best.log
 
+      - name: Bench — SpeechToText.score()
+        shell: bash
+        run: |
+          "$GODOT" --headless --path ci/bench -s bench_score.gd 2>&1 | tee bench_score.log
+          grep -q "\[SCORE\] ok" bench_score.log
+
       - name: Bench — only x64 (no SIMD), as on a CPU without SSE4.2/AVX
         shell: bash
         run: |
@@ -149,4 +155,5 @@ jobs:
             out/bin/**
             bench_best.log
             bench_x64.log
+            bench_score.log
           if-no-files-found: error
