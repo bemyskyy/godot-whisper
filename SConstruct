@@ -253,6 +253,15 @@ if _ggml_cpu_orig in _ggml_cpu_txt:
     with open(_ggml_cpu_path, "w") as f:
         f.write(_ggml_cpu_txt)
 
+# ── Forced scoring of texts (Keep It Down, T-170) ─────────────────────────────
+# whisper_score_sequences() and whisper_set_audio_ctx() for SpeechToText.score(). The ggml_dl build (CMake) applies the
+# same patch before it runs CMake, see .github/workflows/build_cpu_variants.yml.
+with open(whisper_dir + "/include/whisper.h", "r") as f:
+    _has_score = "whisper_score_sequences" in f.read()
+if not _has_score:
+    import subprocess
+    subprocess.check_call(["git", "apply", "--ignore-whitespace", os.path.abspath("patches/whisper-score.patch")], cwd=whisper_dir)
+
 # ── whisper.cpp library itself ────────────────────────────────────────────────
 sources.append(whisper_dir + "/src/whisper.cpp")
 

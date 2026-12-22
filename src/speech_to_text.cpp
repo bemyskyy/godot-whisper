@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cfloat>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -17,6 +18,7 @@
 #include <godot_cpp/variant/packed_vector2_array.hpp>
 #include <godot_cpp/variant/utility_functions.hpp>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -477,6 +479,7 @@ void SpeechToText::_load_model() {
 	if (!context_instance) {
 		_set_error("Failed to initialize Whisper context from model: " + model_path);
 	}
+	_build_token_ids();
 }
 
 void SpeechToText::_load_vad_model() {
@@ -810,6 +813,187 @@ Array SpeechToText::transcribe(PackedFloat32Array buffer, String initial_prompt,
 	return return_value;
 }
 
+void SpeechToText::_build_token_ids() {
+	token_ids.clear();
+	if (!context_instance) {
+		return;
+	}
+	const int n_text = whisper_token_eot(context_instance);
+	token_ids.reserve(n_text);
+	for (int id = 0; id < n_text; id++) {
+		// emplace keeps the first one: the lowest rank of a repeated string
+		token_ids.emplace(whisper_token_to_str(context_instance, id), id);
+	}
+}
+
+// Byte-pair encoding as in tiktoken: inside a piece (a word with the space before it, or a run of other characters)
+// the adjacent pair with the lowest id is merged until nothing merges. whisper_tokenize() takes the longest match
+// instead and cuts words in a way the model was not trained on, so its scores would be lower.
+std::vector<int> SpeechToText::_tokenize(const std::string &p_text) const {
+	std::vector<int> out;
+	const auto is_word_byte = [](unsigned char c) {
+		return c >= 0x80 || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+	};
+	size_t at = 0;
+	while (at < p_text.size()) {
+		size_t end = at;
+		if (p_text[end] == ' ' && end + 1 < p_text.size() && p_text[end + 1] != ' ') {
+			end++;
+		}
+		const bool word = is_word_byte((unsigned char)p_text[end]);
+		const size_t from = end;
+		while (end < p_text.size() && (end == from || (p_text[end] != ' ' && is_word_byte((unsigned char)p_text[end]) == word))) {
+			end++;
+		}
+		std::vector<std::string> parts;
+		for (size_t i = at; i < end; i++) {
+			parts.push_back(p_text.substr(i, 1));
+		}
+		while (parts.size() > 1) {
+			int best_rank = INT_MAX;
+			size_t best = 0;
+			for (size_t i = 0; i + 1 < parts.size(); i++) {
+				const auto found = token_ids.find(parts[i] + parts[i + 1]);
+				if (found != token_ids.end() && found->second < best_rank) {
+					best_rank = found->second;
+					best = i;
+				}
+			}
+			if (best_rank == INT_MAX) {
+				break;
+			}
+			parts[best] += parts[best + 1];
+			parts.erase(parts.begin() + best + 1);
+		}
+		for (const std::string &part : parts) {
+			const auto found = token_ids.find(part);
+			if (found != token_ids.end()) {
+				out.push_back(found->second);
+			}
+		}
+		at = end;
+	}
+	return out;
+}
+
+Dictionary SpeechToText::score(PackedFloat32Array buffer, PackedStringArray texts, int audio_ctx, int max_free_tokens) {
+	clear_last_error();
+	Dictionary out;
+	if (!context_instance) {
+		_set_error("Whisper context is null. Set language_model to a valid WhisperResource (.bin) before scoring.");
+		return out;
+	}
+	const int threads = n_threads > 0 ? n_threads : std::min(4, (int)std::thread::hardware_concurrency());
+	// whisper.cpp pads the mel to the window itself; an empty buffer still gives a window of silence
+	if (whisper_pcm_to_mel(context_instance, buffer.ptr(), buffer.size(), threads) != 0) {
+		_set_error("Failed to compute the mel spectrogram.");
+		return out;
+	}
+	const uint64_t started = Time::get_singleton()->get_ticks_usec();
+	whisper_set_audio_ctx(context_instance, audio_ctx);
+	if (whisper_encode(context_instance, 0, threads) != 0) {
+		_set_error("Failed to encode audio.");
+		return out;
+	}
+	const uint64_t encoded = Time::get_singleton()->get_ticks_usec();
+	const std::vector<whisper_token> prefix = {
+		whisper_token_sot(context_instance),
+		whisper_token_lang(context_instance, whisper_lang_id(_language_to_code(language))),
+		whisper_token_transcribe(context_instance),
+		whisper_token_not(context_instance),
+	};
+	const int n_vocab = whisper_n_vocab(context_instance);
+	const int eot = whisper_token_eot(context_instance);
+
+	// Free greedy decoding: what the model hears by itself. Text tokens and the end only, no timestamps.
+	std::string free_text;
+	double free_logprob = 0.0;
+	int free_tokens = 0;
+	bool free_ended = false;
+	std::vector<whisper_token> next = prefix;
+	int n_past = 0;
+	float no_speech = 0.0f;
+	for (int step = 0; step <= max_free_tokens; step++) {
+		if (whisper_decode(context_instance, next.data(), next.size(), n_past, threads) != 0) {
+			_set_error("Failed to decode.");
+			return out;
+		}
+		const float *logits = whisper_get_logits(context_instance) + (size_t)n_vocab * (next.size() - 1);
+		n_past += next.size();
+		const float top = *std::max_element(logits, logits + n_vocab);
+		double sum = 0.0;
+		for (int i = 0; i < n_vocab; i++) {
+			sum += std::exp((double)(logits[i] - top));
+		}
+		if (step == 0) {
+			no_speech = (float)(std::exp((double)(logits[whisper_token_nosp(context_instance)] - top)) / sum);
+		}
+		const int best = std::max_element(logits, logits + eot + 1) - logits;
+		free_logprob += (double)(logits[best] - top) - std::log(sum);
+		if (best == eot) {
+			free_ended = true;
+			break;
+		}
+		if (step == max_free_tokens) {
+			break;
+		}
+		free_text += whisper_token_to_str(context_instance, best);
+		free_tokens++;
+		next = { best };
+	}
+	const uint64_t heard = Time::get_singleton()->get_ticks_usec();
+
+	// Forced decoding of the texts, all in one or two batches.
+	std::vector<whisper_token> tokens;
+	std::vector<int> lens;
+	for (int i = 0; i < texts.size(); i++) {
+		const CharString utf8 = texts[i].utf8();
+		const std::vector<int> ids = _tokenize(std::string(utf8.get_data(), utf8.length()));
+		tokens.insert(tokens.end(), ids.begin(), ids.end());
+		lens.push_back(ids.size());
+	}
+	Array scores;
+	if (!lens.empty()) {
+		std::vector<float> logprobs(tokens.size() + lens.size());
+		if (whisper_score_sequences(context_instance, prefix.data(), prefix.size(), tokens.data(), lens.data(), lens.size(), threads, logprobs.data()) != 0) {
+			_set_error("Failed to score the texts.");
+			return out;
+		}
+		size_t from = 0;
+		size_t token_at = 0;
+		for (const int len : lens) {
+			double total = 0.0;
+			PackedFloat32Array parts;
+			for (int k = 0; k <= len; k++) {
+				total += logprobs[from + k];
+				parts.push_back(logprobs[from + k]);
+			}
+			PackedInt32Array ids;
+			for (int k = 0; k < len; k++) {
+				ids.push_back(tokens[token_at + k]);
+			}
+			Dictionary one;
+			one["logprob"] = total;
+			one["parts"] = parts;
+			one["ids"] = ids;
+			scores.push_back(one);
+			from += len + 1;
+			token_at += len;
+		}
+	}
+	const uint64_t scored = Time::get_singleton()->get_ticks_usec();
+	out["text"] = String::utf8(free_text.c_str());
+	out["logprob"] = free_logprob;
+	out["tokens"] = free_tokens;
+	out["ended"] = free_ended;
+	out["no_speech"] = no_speech;
+	out["scores"] = scores;
+	out["encode_ms"] = (int64_t)((encoded - started) / 1000);
+	out["hear_ms"] = (int64_t)((heard - encoded) / 1000);
+	out["score_ms"] = (int64_t)((scored - heard) / 1000);
+	return out;
+}
+
 void SpeechToText::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_language"), &SpeechToText::get_language);
 	ClassDB::bind_method(D_METHOD("set_language", "language"), &SpeechToText::set_language);
@@ -838,6 +1022,7 @@ void SpeechToText::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_last_error"), &SpeechToText::get_last_error);
 	ClassDB::bind_method(D_METHOD("clear_last_error"), &SpeechToText::clear_last_error);
 	ClassDB::bind_method(D_METHOD("transcribe", "buffer", "initial_prompt", "audio_ctx"), &SpeechToText::transcribe);
+	ClassDB::bind_method(D_METHOD("score", "buffer", "texts", "audio_ctx", "max_free_tokens"), &SpeechToText::score, DEFVAL(32));
 	ClassDB::bind_method(D_METHOD("voice_activity_detection", "buffer"), &SpeechToText::voice_activity_detection);
 	ClassDB::bind_method(D_METHOD("detect_speech_segments", "buffer"), &SpeechToText::detect_speech_segments);
 	ClassDB::bind_method(D_METHOD("get_last_speech_segments"), &SpeechToText::get_last_speech_segments);

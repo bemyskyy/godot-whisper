@@ -1,6 +1,9 @@
 #ifndef SPEECH_TO_TEXT_H
 #define SPEECH_TO_TEXT_H
 
+#include <string>
+#include <unordered_map>
+#include <vector>
 #include "resource_whisper.h"
 
 #include <godot_cpp/classes/mutex.hpp>
@@ -161,6 +164,10 @@ private:
 	void _set_error(const String &p_message);
 	whisper_vad_params _get_silero_vad_params() const;
 	PackedFloat32Array _filter_speech_samples(PackedFloat32Array buffer);
+	// Vocabulary of the loaded model: bytes of a text token -> id (tiktoken ranks), for _tokenize.
+	std::unordered_map<std::string, int> token_ids;
+	void _build_token_ids();
+	std::vector<int> _tokenize(const std::string &p_text) const;
 	std::vector<float> _add_audio_buffer(PackedVector2Array buffer);
 	const char *_language_to_code(Language language);
 
@@ -183,6 +190,8 @@ public:
 	_FORCE_INLINE_ Array get_last_speech_segments() const { return last_speech_segments; }
 	PackedFloat32Array resample(PackedVector2Array buffer, SpeechToText::InterpolatorType interpolator_type);
 	Array transcribe(PackedFloat32Array buffer, String initial_prompt, int audio_ctx);
+	// How well each of p_texts fits the sound, next to what the model hears by itself (Keep It Down, T-170).
+	Dictionary score(PackedFloat32Array buffer, PackedStringArray texts, int audio_ctx, int max_free_tokens);
 	void set_language(int p_language);
 	int get_language();
 	void set_language_model(Ref<WhisperResource> p_model);

@@ -1,0 +1,132 @@
+diff --git a/include/whisper.h b/include/whisper.h
+index f4cc6bf..8e97313 100644
+--- a/include/whisper.h
++++ b/include/whisper.h
+@@ -339,6 +339,25 @@ extern "C" {
+                                int   n_past,
+                                int   n_threads);
+ 
++    // Keep It Down (T-170): forced decoding of several texts at once against the current encoder output.
++    // All sequences share one prefix and go through the decoder in as few batches as fit.
++    // tokens - the sequences one after another, lens[i] - length of the i-th one.
++    // logprobs gets, for every sequence, lens[i] + 1 values: log p of each token given the prefix and the
++    // tokens before it, then log p of the end of text. Nothing is suppressed, temperature is 1.
++    // Returns 0 on success
++    WHISPER_API int whisper_score_sequences(
++            struct whisper_context * ctx,
++               const whisper_token * prefix,
++                               int   n_prefix,
++               const whisper_token * tokens,
++                         const int * lens,
++                               int   n_seqs,
++                               int   n_threads,
++                             float * logprobs);
++
++    // Frames of the encoder window for the next whisper_encode (0 - the whole 30 s), as whisper_full_params.audio_ctx.
++    WHISPER_API void whisper_set_audio_ctx(struct whisper_context * ctx, int n_audio_ctx);
++
+     // Convert the provided text into tokens.
+     // The tokens pointer must be large enough to hold the resulting tokens.
+     // Returns the number of tokens on success, no more than n_max_tokens
+diff --git a/src/whisper.cpp b/src/whisper.cpp
+index 86bfafe..aa426b4 100644
+--- a/src/whisper.cpp
++++ b/src/whisper.cpp
+@@ -3954,6 +3954,97 @@ int whisper_decode(struct whisper_context * ctx, const whisper_token * tokens, i
+     return whisper_decode_with_state(ctx, ctx->state, tokens, n_tokens, n_past, n_threads);
+ }
+ 
++static float whisper_logprob_of(const float * logits, int n_vocab, whisper_token token) {
++    const float top = *std::max_element(logits, logits + n_vocab);
++    double sum = 0.0;
++    for (int i = 0; i < n_vocab; ++i) {
++        sum += std::exp((double) (logits[i] - top));
++    }
++    return (float) ((double) (logits[token] - top) - std::log(sum));
++}
++
++void whisper_set_audio_ctx(struct whisper_context * ctx, int n_audio_ctx) {
++    if (ctx != nullptr && ctx->state != nullptr) {
++        ctx->state->exp_n_audio_ctx = std::max(0, std::min(n_audio_ctx, ctx->model.hparams.n_audio_ctx));
++    }
++}
++
++int whisper_score_sequences(
++        struct whisper_context * ctx,
++           const whisper_token * prefix,
++                           int   n_prefix,
++           const whisper_token * tokens,
++                     const int * lens,
++                           int   n_seqs,
++                           int   n_threads,
++                         float * logprobs) {
++    if (ctx == nullptr || ctx->state == nullptr || n_prefix <= 0 || n_seqs <= 0) {
++        return -1;
++    }
++    auto & state = *ctx->state;
++    auto & batch = state.batch;
++    const int n_vocab = ctx->model.hparams.n_vocab;
++    // whisper_batch_init(n_text_ctx, ...) - the batch, and the KV cache holds the prefix on top of it
++    const int capacity = std::min(ctx->model.hparams.n_text_ctx, (int) state.kv_self.size) - n_prefix;
++
++    whisper_kv_cache_clear(state.kv_self);
++    whisper_batch_prep_legacy(batch, prefix, n_prefix, 0, 0);
++    if (!whisper_decode_internal(*ctx, state, batch, n_threads, false, nullptr, nullptr)) {
++        WHISPER_LOG_ERROR("%s: failed to eval the prefix\n", __func__);
++        return 1;
++    }
++    const std::vector<float> first(
++            state.logits.begin() + (size_t) n_vocab*(n_prefix - 1),
++            state.logits.begin() + (size_t) n_vocab*n_prefix);
++
++    int at_token = 0; // where the sequence starts in tokens
++    int at_out   = 0; // ... and in logprobs
++    for (int from = 0; from < n_seqs; ) {
++        // as many sequences as fit into one batch
++        int n_tokens = 0;
++        int to = from;
++        while (to < n_seqs && n_tokens + lens[to] <= capacity) {
++            n_tokens += lens[to];
++            ++to;
++        }
++        if (to == from) {
++            WHISPER_LOG_ERROR("%s: sequence %d is too long (%d tokens, max %d)\n", __func__, from, lens[from], capacity);
++            return 2;
++        }
++        batch.n_tokens = 0;
++        for (int s = from, t = at_token; s < to; ++s) {
++            whisper_kv_cache_seq_cp(state.kv_self, 0, s + 1, 0, n_prefix);
++            for (int k = 0; k < lens[s]; ++k, ++t) {
++                const int i = batch.n_tokens++;
++                batch.token   [i]    = tokens[t];
++                batch.pos     [i]    = n_prefix + k;
++                batch.n_seq_id[i]    = 1;
++                batch.seq_id  [i][0] = s + 1;
++                batch.logits  [i]    = 1;
++            }
++        }
++        if (batch.n_tokens > 0 && !whisper_decode_internal(*ctx, state, batch, n_threads, false, nullptr, nullptr)) {
++            WHISPER_LOG_ERROR("%s: failed to eval\n", __func__);
++            return 3;
++        }
++        for (int s = from, i = 0; s < to; ++s) {
++            for (int k = 0; k <= lens[s]; ++k) {
++                const float * logits = k == 0 ? first.data() : state.logits.data() + (size_t) n_vocab*(i + k - 1);
++                const whisper_token next = k < lens[s] ? tokens[at_token + k] : whisper_token_eot(ctx);
++                logprobs[at_out++] = whisper_logprob_of(logits, n_vocab, next);
++            }
++            i += lens[s];
++            at_token += lens[s];
++        }
++        for (int s = from; s < to; ++s) {
++            whisper_kv_cache_seq_rm(state.kv_self, s + 1, -1, -1);
++        }
++        from = to;
++    }
++    whisper_kv_cache_clear(state.kv_self);
++    return 0;
++}
++
+ int whisper_tokenize(struct whisper_context * ctx, const char * text, whisper_token * tokens, int n_max_tokens) {
+     const auto res = tokenize(ctx->vocab, text);
+ 
